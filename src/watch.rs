@@ -2,8 +2,7 @@
 //! show devices appearing and disappearing without ever blocking on enumeration.
 
 use crate::devices::name_of;
-use crate::discovery::{Discovery, Receiver};
-use crate::proto::DISCOVERY_PORT;
+use crate::net::{NetHandle, Peer};
 use cpal::traits::HostTrait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +14,7 @@ pub struct Snapshot {
     pub inputs: Vec<String>,
     pub outputs: Vec<String>,
     /// Network receivers announcing themselves on the LAN right now.
-    pub receivers: Vec<Receiver>,
+    pub receivers: Vec<Peer>,
 }
 
 fn names(it: Result<impl Iterator<Item = cpal::Device>, impl std::fmt::Debug>) -> Vec<String> {
@@ -35,13 +34,13 @@ pub fn enumerate() -> Snapshot {
 
 pub struct Watcher {
     snap: Arc<Mutex<Snapshot>>,
-    discovery: Discovery,
+    net: Option<Arc<NetHandle>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 impl Watcher {
-    pub fn start() -> Watcher {
+    pub fn start(net: Option<Arc<NetHandle>>) -> Watcher {
         let snap = Arc::new(Mutex::new(enumerate())); // ready immediately
         let stop = Arc::new(AtomicBool::new(false));
         let (s2, st2) = (snap.clone(), stop.clone());
@@ -62,12 +61,12 @@ impl Watcher {
                 }
             })
             .expect("spawn watcher");
-        Watcher { snap, discovery: Discovery::start(DISCOVERY_PORT), stop, join: Some(join) }
+        Watcher { snap, net, stop, join: Some(join) }
     }
 
     pub fn snapshot(&self) -> Snapshot {
         let mut s = self.snap.lock().map(|g| g.clone()).unwrap_or_default();
-        s.receivers = self.discovery.receivers();
+        s.receivers = self.net.as_ref().map(|n| n.receivers()).unwrap_or_default();
         s
     }
 }

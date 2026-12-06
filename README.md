@@ -27,10 +27,12 @@ as you like, on any OS, with per-device delay and volume.
 - **Interactive terminal UI** (ratatui): add and remove outputs from a live
   dropdown while audio is playing, and change each output's **volume and latency
   on demand**. The device list updates as hardware is plugged in or removed.
-- **Network streaming.** Send the audio to other laptops running `audio-fanout
-  --receive`. A receiver shows up as just another output: the same volume, delay,
-  mute, live add/remove and automatic reconnection, with raw PCM over UDP and no
-  codec latency. See [Network streaming](#network-streaming).
+- **Network streaming, over [iroh](https://docs.iroh.computer).** Send the audio to
+  other laptops running `audio-fanout --receive`, on the same network or across the
+  internet. A receiver shows up as just another output: the same volume, delay,
+  mute, live add/remove and automatic reconnection. Connections are encrypted and
+  authenticated, with NAT hole punching and relay fallback, and audio travels as
+  QUIC datagrams with no codec latency. See [Network streaming](#network-streaming).
 - **Any number of outputs**, each on its own audio thread. One failing device
   does not stop the others.
 - **Drift correction.** Every device has its own hardware clock, so naive copying
@@ -104,32 +106,45 @@ laptops are **receivers**: each plays the stream on its own speakers. In the
 broadcaster's table a receiver is simply another output row.
 
 ```
- broadcaster                                          receiver (another laptop)
- apps -> virtual device -> audio-fanout  --UDP-->  audio-fanout --receive -> speakers
-                          \-> local outputs
+ broadcaster                       iroh (QUIC, encrypted)            receiver
+ apps -> virtual device -> audio-fanout  ======================>  audio-fanout --receive -> speakers
+                          \-> local outputs      direct, or via a relay
 ```
+
+The transport is [iroh](https://docs.iroh.computer). It gives this project, without
+any code of its own: encryption and authentication of every connection (peers are
+identified by public keys), **NAT hole punching** so two laptops behind different
+routers can connect directly, a **relay** as fallback when a direct path is
+impossible, and address lookup (mDNS on the local network, DNS across the internet).
 
 ### Quick start
 
 On each receiving laptop:
 
 ```sh
-audio-fanout --receive                 # plays on the default output device
+audio-fanout --receive                  # plays on the default output device
 audio-fanout --receive --device "Headphones" --name "Kitchen"
 ```
 
-On the broadcaster, either press `a`: receivers on the same network announce
-themselves once a second and appear in the dropdown (and disappear when they
-stop), or add one by address with `n` (type `192.168.1.5` or `192.168.1.5:47800`),
-or start with it:
+It prints its **endpoint ID** and a **ticket**:
 
-```sh
-audio-fanout --source "CABLE Output" --send 192.168.1.5 --send "kitchen.local,120,50"
+```
+Receiver "Kitchen" is ready.
+  endpoint ID : 4e9e9d0bbf20ce1b05eba08d5ab4de80...
+  ticket      : endpointabhj5hilx4qm4gyf5oqi2wvu32aj7a6unduv5teh7ut5hkfykxh6u...
 ```
 
-`--send HOST[:PORT][,DELAY_MS[,VOLUME_PCT]]`. Receivers listen on UDP **47800**
-and announce themselves to UDP **47801**. On Windows, allow `audio-fanout` through
-the firewall on private networks when prompted (the receiver must accept incoming UDP).
+On the broadcaster:
+
+- **Same network:** press `a`. Receivers announce themselves over mDNS and appear in
+  the dropdown (and disappear when they stop).
+- **Any network:** press `n` and paste the receiver's **ticket** (or start with
+  `--send <ticket>`). The ticket carries the receiver's identity, relay and
+  addresses, so this works across the internet.
+
+```sh
+audio-fanout --source "CABLE Output" --send <ticket>,120,50     # delay 120 ms, volume 50%
+```
 
 ### Controls work as for any output
 
@@ -141,17 +156,55 @@ is applied on top (`--no-follow-volume` to disable). A receiver the broadcaster
 cannot reach is shown as waiting or lost and is retried automatically; when it
 returns, only that output resyncs.
 
-The receiver row also shows the **link**: round-trip time, packet loss, and the
-receiver's own buffer fill. `◐ no output` means the link is fine but the receiver has
-no working output device.
+The receiver row also shows the **link**: whether it runs `● direct` or `● relay`,
+the round-trip time, packet loss, and the receiver's own buffer fill. `◐ no output`
+means the link is fine but the receiver has no working output device.
+
+### Security
+
+- Every connection is **encrypted**, and each side is identified by an ed25519 key.
+  Identities are generated on first run and stored per role (`broadcaster.key`,
+  `receiver.key`) in `%APPDATA%\audio-fanout` or `~/.config/audio-fanout`. Treat
+  those files like SSH keys. `audio-fanout --id` prints both IDs.
+- A receiver is **open by default**: any broadcaster that can reach it may stream to
+  it, and it says so when it starts. Restrict it with the broadcaster's ID, shown in
+  the headless log and by `--id`:
+
+  ```sh
+  audio-fanout --receive --allow <broadcaster ID> --allow <another ID>
+  ```
+- A receiver serves one broadcaster at a time. The same identity reconnecting takes
+  over its own session; any other is told the receiver is busy.
+- Anyone who holds a receiver's ticket can try to connect to it. As with any peer-to-peer
+  tool, the peers on the other end can learn your IP address, which is how direct
+  connections work.
+
+### Direct or relay
+
+About nine in ten networks allow iroh to hole-punch a direct connection; on the
+rest, traffic goes through a relay server. By default that means n0's public
+relays, which iroh documents as **rate-limited and for development and testing**
+(no uptime or performance guarantees). Audio is about 3.1 Mbit/s per receiver, so for
+anything you depend on across networks, run your own relay and pass it to both sides:
+
+```sh
+audio-fanout --receive --relay-url https://relay.example.com
+audio-fanout --source ... --relay-url https://relay.example.com
+```
+
+The TUI marks a relayed connection `● relay` in yellow, because it adds latency and
+can be throttled. `--lan-only` turns off the relay and all internet lookups, so
+nothing leaves your network (and receivers are then found by mDNS or by ticket
+only on that network).
 
 ### How it stays low-latency
 
-- **UDP, not TCP.** A lost packet becomes a few milliseconds of silence instead of
-  stalling the stream behind a retransmission.
-- **No codec.** Audio goes out as raw 32-bit float PCM (about 3.1 Mbit/s per receiver for
-  48 kHz stereo), so there is no compression delay.
-- **Small packets** of about 3 ms of audio, under the size where IP would fragment them.
+- **QUIC datagrams, not streams.** A lost packet becomes a few milliseconds of
+  silence instead of stalling the stream behind a retransmission. The handshake alone
+  uses a reliable stream.
+- **No codec.** Audio goes out as raw 32-bit float PCM (about 3.1 Mbit/s per receiver
+  for 48 kHz stereo), so there is no compression delay.
+- **Small packets** of 2.5 ms of audio that fit one datagram.
 - **Loss concealment that keeps time.** A lost packet is replaced by silence of the
   same length, so everything after it stays on its slot and the delay does not drift.
 - **Drift correction on the receiver.** Its device clock differs from the
@@ -163,30 +216,26 @@ no working output device.
 
 Rough expectation from the design (not a measurement): capture period (~10 ms) +
 network (a few ms) + jitter cushion (30 ms by default) + the receiver's device
-buffer (~10 ms) gives roughly 50 ms end to end; with `--jitter-ms 15` on wired
-Ethernet, nearer 35 ms. As with Bluetooth, use the delay controls to line the
+buffer (~10 ms) gives roughly 50 ms end to end on a direct path; a relay adds its
+own round trip on top. As with Bluetooth, use the delay controls to line the
 receivers up with each other and with local speakers by ear.
 
 ### Protocol
 
-All UDP, little-endian, 12-byte header (`"AF"`, version, type, session, sequence).
-Types: `HELLO`/`ACK` (handshake, retransmitted until acknowledged), `AUDIO`,
-`STATE` (delay, volume, mute and a timestamp, which doubles as a ping), `PONG`
-(echoed timestamp plus receiver statistics), `BYE`, and `ANNOUNCE` (discovery). The
-full layout is documented at the top of `src/proto.rs`. A receiver serves one
-broadcaster at a time: a restarted broadcaster on the same machine takes over, a
-second machine is told the receiver is busy, and a broadcaster that goes silent for
-1.5 s is dropped.
+Messages are small binary packets (`src/proto.rs`) inside the iroh connection: a
+`HELLO`/`ACK` handshake on a reliable stream, then `AUDIO`, `STATE` (delay, volume,
+mute and a timestamp, which doubles as a ping) and `PONG` (echoed timestamp plus
+receiver statistics) as datagrams. ALPN: `audio-fanout/1`.
 
 ### Network limits
 
-- **No encryption or authentication.** Anyone on the same network can send audio to a
-  receiver that is idle. Use it on networks you trust.
 - Wi-Fi works but is the weak link: prefer 5 GHz, avoid congested channels, and turn
-  off Wi-Fi power saving. Networks with "client isolation" block receivers from
-  being reached, and broadcast-blocking networks hide them from discovery (use `n`
-  or `--send` with the address).
-- IPv4 only. One broadcaster per receiver, and one output device per receiver.
+  off Wi-Fi power saving.
+- mDNS discovery needs multicast, which some networks block (guest Wi-Fi, client
+  isolation); paste the ticket instead.
+- The first connection across the internet can take a few seconds (finding the peer,
+  hole punching) before audio starts.
+- One broadcaster per receiver, and one output device per receiver.
 - Receivers are not synchronized to a shared clock: alignment between them is by ear.
 
 ## Setup
@@ -264,7 +313,7 @@ audio-fanout --source "CABLE Output" --out "Speakers:180" --out "Earbuds:0:50"  
 | `{` `}` | Delay down / up by 50 ms |
 | `m` | Mute / unmute the selected output |
 | `a` | Add an output: opens a dropdown of the devices and network receivers present right now |
-| `n` | Add a network receiver by typing its address |
+| `n` | Add a network receiver by pasting its ticket or endpoint ID |
 | `d` or `Del` | Remove the selected output |
 | `f` | Follow / stop following the system volume |
 | `q` or `Ctrl-C` | Quit |
@@ -302,8 +351,13 @@ Logs go to stdout and Enter quits. This uses the same engine as the TUI.
 | `--out NAME[:DELAY[:VOL]]` | An output. `DELAY` in milliseconds, `VOL` in percent. Repeat for each output |
 | `--no-follow-volume` | Start without following the system volume |
 | `--no-tui` | Run without the terminal UI |
-| `--send HOST[:PORT][,DELAY[,VOL]]` | Stream to a network receiver. Repeat for each one |
-| `--receive` | Run as a network receiver (with `--port`, `--device`, `--jitter-ms`, `--name`) |
+| `--send TICKET_OR_ID[,DELAY[,VOL]]` | Stream to a network receiver. Repeat for each one |
+| `--receive` | Run as a network receiver (with `--device`, `--jitter-ms`, `--name`, `--allow`) |
+| `--allow ID` | (receiver) Only accept this broadcaster. Repeat for several |
+| `--lan-only` | No relay, no internet lookups: this network only |
+| `--relay-url URL` | Use your own iroh relay instead of the public ones |
+| `--no-network` | Switch network features off (no iroh endpoint is started) |
+| `--id` | Print this machine's broadcaster and receiver endpoint IDs |
 
 Names are case-insensitive substrings of what `--list` prints.
 
@@ -386,12 +440,16 @@ audio hardware, and the volume parsers are tested for Linux and macOS output
 formats. The TUI's key handling and drawing are tested without a terminal (a fake engine
 and ratatui's test backend), including the live dropdown following a device by
 name as the list changes. Live delay and volume changes are covered by audio
-tests. Network streaming is tested end to end over real UDP sockets on loopback (handshake,
-audio, every control, statistics, disconnect and reconnect, a silent or dead peer, a
-second broadcaster, foreign and malformed packets), and the protocol decoder is
-fuzzed to never panic. It has not yet been tried between two machines or over Wi-Fi.
-Reconnection and the TUI have not yet been exercised against real devices. The code type-checks
-for Windows (MSVC).
+tests. Network streaming is tested end to end over real iroh endpoints talking over
+loopback (handshake, audio, every control, statistics, ticket parsing, direct-path
+reporting, disconnect and reconnect, a silent or dead peer, a second broadcaster, the
+allow-list, foreign and malformed packets), and the protocol decoder is fuzzed to never
+panic. That setup has no NAT, relay or DNS in the path, so hole punching, relay fallback
+and cross-network lookup rely on iroh itself and have not been exercised here. mDNS
+discovery has an opt-in test (`cargo test -- --ignored mdns`) because it needs real
+multicast. Network streaming has not yet been tried between two machines or over Wi-Fi.
+Reconnection and the TUI have not yet been exercised against real devices. The code
+type-checks for Windows (GNU toolchain; the MSVC target needs Microsoft's tools).
 
 Windows is the primary development platform. macOS and Linux paths are written
 but have not yet been confirmed on real hardware. Reports and fixes are welcome.
@@ -408,13 +466,14 @@ cargo test --release
 - Let the source change format on reconnect
 - Save outputs, delays and volumes in a config file
 - Remember outputs, delays and volumes between runs
-- Network: pairing or encryption, a shared clock for automatic alignment, an optional
-  codec for slow links, multicast for many receivers, and a TCP fallback for networks
-  that block UDP
+- Network: a shared clock for automatic alignment between receivers, an optional codec
+  for slow or relayed links, one stream fanned out to many receivers, and showing a
+  receiver's own device list so the broadcaster can pick which device it plays on
 - Terminal master-volume keys for platforms without a system volume to follow
 - Move to cpal 0.18 (the API changed from the 0.15 used here)
 - A custom macOS virtual device with volume control, if existing ones fall short
 
 ## License
 
-MIT
+Choose a license for the project (for example MIT or Apache-2.0) and add a
+`LICENSE` file.

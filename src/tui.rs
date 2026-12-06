@@ -28,11 +28,20 @@ pub const NEW_OUTPUT_VOLUME_PCT: u32 = 50;
 
 // ---- what the UI needs to know about the engine --------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NetPath {
+    Unknown,
+    Direct,
+    Relay,
+}
+
 /// What the receiver reports about a network output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetView {
     pub rtt_ms: f32,
     pub loss_pct: f32,
+    /// How the connection runs: straight to the peer, or still through a relay server.
+    pub path: NetPath,
     /// The receiver has a working output device.
     pub playing: bool,
 }
@@ -88,6 +97,11 @@ impl EngineLike for Engine {
                         Some(NetView {
                             rtt_ms: n.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0,
                             loss_pct: n.loss_pct(),
+                            path: match n.path.load(Ordering::Relaxed) {
+                                crate::netout::PATH_DIRECT => NetPath::Direct,
+                                crate::netout::PATH_RELAY => NetPath::Relay,
+                                _ => NetPath::Unknown,
+                            },
                             playing: n.playing.load(Ordering::Relaxed),
                         }),
                     ),
@@ -189,7 +203,7 @@ pub fn available_outputs(snap: &Snapshot, source: &str, existing: &[OutputView])
         .collect();
     // network receivers announcing themselves on the LAN, by key `net:IP:PORT`
     for r in &snap.receivers {
-        let key = format!("net:{}", r.addr);
+        let key = crate::net::target_key(&r.id);
         if !existing.iter().any(|o| o.name == key) {
             v.push(key);
         }
@@ -200,10 +214,16 @@ pub fn available_outputs(snap: &Snapshot, source: &str, existing: &[OutputView])
 /// Human-readable text for a device key (device names are their own label).
 pub fn item_label(key: &str, snap: &Snapshot) -> String {
     match key.strip_prefix("net:") {
-        Some(addr) => match snap.receivers.iter().find(|r| r.addr.to_string() == addr) {
-            Some(r) => format!("[net] {} ({}){}", r.name, r.addr.ip(), if r.busy { " - busy" } else { "" }),
-            None => format!("[net] {addr}"),
-        },
+        Some(id) => {
+            let short: String = id.chars().take(10).collect();
+            match snap.receivers.iter().find(|r| r.id.to_string() == id) {
+                Some(r) => {
+                    let name = if r.name.is_empty() { "receiver" } else { &r.name };
+                    format!("[net] {name} ({short}){}", if r.busy { " - busy" } else { "" })
+                }
+                None => format!("[net] {short}..."),
+            }
+        }
         None => key.to_string(),
     }
 }
@@ -437,7 +457,12 @@ pub fn draw(f: &mut Frame, app: &App, vm: &ViewModel) {
             .map(|o| {
                 let (status, color) = if o.connected {
                     if o.net.as_ref().map_or(true, |n| n.playing) {
-                        ("● live", Color::Green)
+                        match o.net.as_ref().map(|n| n.path) {
+                            Some(NetPath::Direct) => ("● direct", Color::Green),
+                            // through a relay: works, but adds latency and may be rate-limited
+                            Some(NetPath::Relay) => ("● relay", Color::Yellow),
+                            _ => ("● live", Color::Green),
+                        }
                     } else {
                         ("◐ no output", Color::Yellow) // linked, but the receiver has no working device
                     }
@@ -495,7 +520,7 @@ pub fn draw(f: &mut Frame, app: &App, vm: &ViewModel) {
     let lines: Vec<Line> = vm.logs.iter().map(|l| Line::from(l.as_str())).collect();
     f.render_widget(Paragraph::new(lines).block(Block::bordered().title(" Log ")), logs);
     let help_text = "↑↓ select   ←→ volume ±5   - + volume ±1   [ ] delay ±10 ms   { } delay ±50 ms\n\
-                     m mute   a add output   n add network receiver   d remove   f follow system volume   q quit";
+                     m mute   a add output   n add receiver by ticket/ID   d remove   f follow system volume   q quit";
     f.render_widget(
         Paragraph::new(help_text).wrap(Wrap { trim: true }).block(Block::bordered().title(" Keys ")),
         help,
@@ -516,7 +541,7 @@ pub fn draw(f: &mut Frame, app: &App, vm: &ViewModel) {
             f.render_widget(Clear, rect);
             let body = Paragraph::new(format!("\n  {text}_")).block(
                 Block::bordered()
-                    .title(" Add network receiver: host[:port] · Enter add · Esc cancel ")
+                    .title(" Add network receiver: paste its ticket or ID · Enter add · Esc cancel ")
                     .border_style(Style::new().fg(Color::Cyan)),
             );
             f.render_widget(body, rect);
@@ -870,33 +895,36 @@ mod tests {
         }
     }
 
-    fn receiver(name: &str, addr: &str, busy: bool) -> crate::discovery::Receiver {
-        crate::discovery::Receiver { name: name.into(), addr: addr.parse().unwrap(), busy }
+    /// A receiver "heard on the LAN", with a fresh identity; returns it and its ID string.
+    fn peer(name: &str, busy: bool) -> (crate::net::Peer, String) {
+        let id = iroh::SecretKey::generate().public();
+        (crate::net::Peer { id, name: name.into(), busy }, id.to_string())
     }
 
     #[test]
     fn discovered_receivers_join_the_live_dropdown_and_leave_it() {
         let mut eng = Fake::new(&["Speakers"]);
         let mut s = snap(&["Speakers"]);
-        s.receivers = vec![receiver("Kitchen", "192.168.1.5:47800", false), receiver("Den", "192.168.1.9:47800", true)];
+        let ((kitchen, kid), (den, did)) = (peer("Kitchen", false), peer("Den", true));
+        s.receivers = vec![kitchen, den];
         let items = available_outputs(&s, &eng.source().name, &eng.outputs());
-        assert_eq!(items, vec!["net:192.168.1.5:47800", "net:192.168.1.9:47800"]);
-        assert_eq!(item_label(&items[0], &s), "[net] Kitchen (192.168.1.5)");
-        assert_eq!(item_label(&items[1], &s), "[net] Den (192.168.1.9) - busy");
+        assert_eq!(items, vec![format!("net:{kid}"), format!("net:{did}")]);
+        assert_eq!(item_label(&items[0], &s), format!("[net] Kitchen ({})", &kid[..10]));
+        assert_eq!(item_label(&items[1], &s), format!("[net] Den ({}) - busy", &did[..10]));
 
         // choose Kitchen from the dropdown: it is added by its net: key
         let mut app = App::default();
         app.on_key(key(KeyCode::Char('a')), &mut eng, &s);
         app.on_key(key(KeyCode::Enter), &mut eng, &s);
-        assert_eq!(eng.outs.last().unwrap().name, "net:192.168.1.5:47800");
+        assert_eq!(eng.outs.last().unwrap().name, format!("net:{kid}"));
 
         // already added: hidden from the list. And a receiver that stopped announcing is gone.
         let items = available_outputs(&s, &eng.source().name, &eng.outputs());
-        assert_eq!(items, vec!["net:192.168.1.9:47800"]);
+        assert_eq!(items, vec![format!("net:{did}")]);
         s.receivers.clear();
         assert!(available_outputs(&s, &eng.source().name, &eng.outputs()).is_empty());
-        // a label for a receiver we no longer hear still renders
-        assert_eq!(item_label("net:10.0.0.2:47800", &s), "[net] 10.0.0.2:47800");
+        // a label for a receiver we no longer hear (e.g. added by ticket) still renders
+        assert_eq!(item_label("net:abcdefghijklmnop", &s), "[net] abcdefghij...");
     }
 
     #[test]
@@ -935,15 +963,31 @@ mod tests {
     }
 
     #[test]
-    fn draws_network_rows_with_link_quality() {
-        let mut eng = Fake::new(&["Speakers", "net:192.168.1.5:47800", "net:192.168.1.9:47800"]);
-        eng.outs[1].net = Some(NetView { rtt_ms: 2.3, loss_pct: 0.5, playing: true });
-        eng.outs[2].net = Some(NetView { rtt_ms: 4.0, loss_pct: 0.0, playing: false });
+    fn draws_network_rows_with_link_quality_and_path() {
+        let ((kitchen, kid), (_, did)) = (peer("Kitchen", false), peer("Den", false));
+        let (_, rid) = peer("Far", false);
+        let mut eng = Fake::new(&["Speakers"]);
+        for id in [&kid, &did, &rid] {
+            eng.add_output(&format!("net:{id}")).unwrap();
+        }
+        let mk = |path, playing, rtt| Some(NetView { rtt_ms: rtt, loss_pct: 0.5, path, playing });
+        eng.outs[1].net = mk(NetPath::Direct, true, 2.3);
+        eng.outs[2].net = mk(NetPath::Direct, false, 4.0);
+        eng.outs[3].net = mk(NetPath::Relay, true, 61.0);
         let mut s = snap(&[]);
-        s.receivers = vec![receiver("Kitchen", "192.168.1.5:47800", false)];
+        s.receivers = vec![kitchen];
         let vm = ViewModel::build(&eng, &s);
-        let text = screen(&vm, &App::default(), 130, 30);
-        for needle in ["[net] Kitchen (192.168.1.5)", "rtt 2.3 ms, 0.5% loss", "no output", "[net] 192.168.1.9:47800", "Drift / link", "add network receiver"] {
+        let text = screen(&vm, &App::default(), 140, 30);
+        for needle in [
+            format!("[net] Kitchen ({})", &kid[..10]).as_str(),
+            "rtt 2.3 ms, 0.5% loss",
+            "● direct",
+            "no output",
+            "● relay",
+            "rtt 61.0 ms",
+            "Drift / link",
+            "add receiver by ticket/ID",
+        ] {
             assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
         }
     }
