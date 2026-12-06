@@ -87,6 +87,10 @@ impl NetSender {
         proto::HEADER_LEN + 2 + self.fpp * self.ch * 4
     }
 
+    fn buffered_packets(&self) -> usize {
+        self.cons.occupied_len() / (self.fpp * self.ch)
+    }
+
     /// Begin a new session: audio buffered while nobody was listening is stale, drop it.
     pub fn start_session(&mut self, session: u32) {
         let n = self.cons.occupied_len();
@@ -95,11 +99,16 @@ impl NetSender {
         self.seq = 0;
     }
 
-    /// Send every complete packet that is available. Returns how many were sent.
-    pub fn pump(&mut self, mut send: impl FnMut(&[u8])) -> usize {
+    /// Send at most one packet, letting the network thread pace the stream instead of
+    /// dumping an entire capture callback into the socket as one burst.
+    pub fn pump_one(&mut self, send: impl FnMut(&[u8])) -> bool {
+        self.pump_limit(1, send) == 1
+    }
+
+    fn pump_limit(&mut self, limit: usize, mut send: impl FnMut(&[u8])) -> usize {
         let need = self.fpp * self.ch;
         let mut n = 0;
-        while self.cons.occupied_len() >= need {
+        while n < limit && self.cons.occupied_len() >= need {
             self.cons.pop_slice(&mut self.scratch[..need]);
             proto::encode_audio_start(&mut self.buf, self.session, self.seq, self.fpp as u16);
             proto::push_samples(&mut self.buf, &self.scratch[..need]);
@@ -244,9 +253,10 @@ impl Connector for NetConnector {
         let join = {
             let (sender, settings, stats) = (self.sender.clone(), self.settings.clone(), self.stats.clone());
             let (stop, alive, conn, last_pong) = (stop.clone(), alive.clone(), conn.clone(), last_pong.clone());
+            let packet_period = Duration::from_secs_f64(fpp as f64 / rate.max(1) as f64);
             thread::Builder::new()
                 .name("fanout-net-send".into())
-                .spawn(move || send_loop(conn, session, sender, settings, stats, stop, alive, epoch, last_pong))
+                .spawn(move || send_loop(conn, session, sender, settings, stats, stop, alive, epoch, last_pong, packet_period, need))
                 .map_err(|e| anyhow!("cannot start sender thread: {e}"))?
         };
         Ok(NetConn { stop, alive, join: Some(join), conn, desc: format!("{peer_name} (iroh, {rate} Hz, {channels} ch)") })
@@ -269,8 +279,9 @@ fn path_of(conn: &Connection) -> u8 {
         .unwrap_or(PATH_UNKNOWN)
 }
 
-/// Forward audio and send settings the moment they change (and as a heartbeat). Polls
-/// every millisecond; see the note on timer resolution in `main` (Windows).
+/// Forward audio and send settings the moment they change (and as a heartbeat). Audio
+/// is paced at its sample duration: capture callbacks commonly contain several packets,
+/// and queueing all of them at once needlessly bursts into Wi-Fi and QUIC buffers.
 #[allow(clippy::too_many_arguments)]
 fn send_loop(
     conn: Connection,
@@ -282,27 +293,55 @@ fn send_loop(
     alive: Arc<AtomicBool>,
     epoch: Instant,
     last_pong: Arc<AtomicU64>,
+    packet_period: Duration,
+    packet_bytes: usize,
 ) {
     let mut out = Vec::with_capacity(64);
     let mut last_sent: Option<(u16, u8, bool)> = None;
     let mut last_state_at = Instant::now();
     let mut last_path_at = Instant::now() - Duration::from_secs(1);
+    let mut next_audio_at = Instant::now();
     let mut state_seq = 0u32;
     // the receiver has had no chance to answer yet: count from now
     last_pong.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
 
     while !stop.load(Ordering::Relaxed) && alive.load(Ordering::Relaxed) {
+        let now = Instant::now();
         let mut dead = false;
-        if let Ok(mut s) = sender.lock() {
-            let n = s.pump(|pkt| {
-                if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(pkt)) {
-                    // a full send buffer just drops old audio; only a dead connection matters
-                    if matches!(e, SendDatagramError::ConnectionLost(_)) {
-                        dead = true;
-                    }
+        if now >= next_audio_at {
+            let mut sent = false;
+            let mut buffered = 0;
+            // send_datagram discards older queued audio when its buffer is full. Leave the
+            // samples in our own ring instead, so iroh never silently reorders that policy.
+            if conn.datagram_send_buffer_space() >= packet_bytes {
+                if let Ok(mut s) = sender.lock() {
+                    sent = s.pump_one(|pkt| {
+                        if let Err(e) = conn.send_datagram(Bytes::copy_from_slice(pkt)) {
+                            if matches!(e, SendDatagramError::ConnectionLost(_)) {
+                                dead = true;
+                            }
+                        }
+                    });
+                    buffered = s.buffered_packets();
                 }
-            });
-            stats.packets_sent.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            if sent {
+                stats.packets_sent.fetch_add(1, Ordering::Relaxed);
+                next_audio_at += packet_period;
+                // Permit a small amount of catch-up after scheduling jitter, but never a
+                // long burst. A backlog remains buffered instead of hammering the receiver.
+                if now.saturating_duration_since(next_audio_at) > Duration::from_millis(10) {
+                    next_audio_at = now + packet_period;
+                }
+                // The capture clock is not necessarily the same as Instant's clock. If it
+                // runs slightly fast, drain the backlog at bounded 2x speed rather than
+                // letting it grow until the source ring fills after a long session.
+                if buffered > 8 {
+                    next_audio_at = next_audio_at.min(now + packet_period / 2);
+                }
+            } else {
+                next_audio_at = now + Duration::from_millis(1);
+            }
         }
         if dead {
             break;
@@ -315,10 +354,17 @@ fn send_loop(
         );
         if last_sent != Some(cur) || last_state_at.elapsed() >= HEARTBEAT {
             proto::encode_state(&mut out, session, state_seq, cur.0, cur.1, cur.2, epoch.elapsed().as_micros() as u64);
-            let _ = conn.send_datagram(Bytes::copy_from_slice(&out));
-            state_seq = state_seq.wrapping_add(1);
-            last_sent = Some(cur);
-            last_state_at = Instant::now();
+            if conn.datagram_send_buffer_space() >= out.len() {
+                match conn.send_datagram(Bytes::copy_from_slice(&out)) {
+                    Ok(()) => {
+                        state_seq = state_seq.wrapping_add(1);
+                        last_sent = Some(cur);
+                        last_state_at = Instant::now();
+                    }
+                    Err(SendDatagramError::ConnectionLost(_)) => break,
+                    Err(_) => {} // retry on the next pass without dropping queued audio
+                }
+            }
         }
 
         if last_path_at.elapsed() >= Duration::from_secs(1) {
@@ -330,7 +376,10 @@ fn send_loop(
         if Duration::from_millis(silent_for) > PEER_TIMEOUT {
             break; // receiver gone: let the supervisor reconnect
         }
-        thread::sleep(Duration::from_millis(1));
+        // Some channel counts need packets less than 1 ms apart. Sleep only to the next
+        // deadline; an overdue deadline then runs again immediately instead of under-sending.
+        let wait = next_audio_at.saturating_duration_since(Instant::now());
+        thread::sleep(wait.min(Duration::from_millis(1)));
     }
     alive.store(false, Ordering::Relaxed);
 }
@@ -354,7 +403,7 @@ mod tests {
         let samples: Vec<f32> = (0..2000).map(|i| i as f32 / 2000.0).collect();
         prod.push_slice(&samples);
         let mut packets: Vec<Vec<u8>> = Vec::new();
-        let sent = tx.pump(|p| packets.push(p.to_vec()));
+        let sent = tx.pump_limit(usize::MAX, |p| packets.push(p.to_vec()));
         assert_eq!(sent, 8);
         for (i, p) in packets.iter().enumerate() {
             match proto::decode(p) {
@@ -367,11 +416,27 @@ mod tests {
             }
         }
         // the remainder waits for more audio, then goes out in order
-        assert_eq!(tx.pump(|_| panic!("nothing complete yet")), 0);
+        assert_eq!(tx.pump_limit(usize::MAX, |_| panic!("nothing complete yet")), 0);
         prod.push_slice(&samples[..160]); // 80 more frames: 40 + 80 = one full packet
         let mut next = Vec::new();
-        assert_eq!(tx.pump(|p| next.push(p.to_vec())), 1);
+        assert_eq!(tx.pump_limit(usize::MAX, |p| next.push(p.to_vec())), 1);
         assert!(matches!(proto::decode(&next[0]), Some(Packet::Audio { seq: 8, .. })));
+    }
+
+    #[test]
+    fn pump_one_limits_a_capture_burst_to_one_packet() {
+        let rb = HeapRb::<f32>::new(48_000 * 2);
+        let (mut prod, cons) = rb.split();
+        let mut tx = NetSender::new(cons, 2);
+        tx.start_session(9);
+        prod.push_slice(&vec![0.25f32; 960 * 2]); // eight packets arrive in one callback
+
+        let mut packets = Vec::new();
+        assert!(tx.pump_one(|p| packets.push(p.to_vec())));
+        assert_eq!(packets.len(), 1);
+        assert!(matches!(proto::decode(&packets[0]), Some(Packet::Audio { session: 9, seq: 0, .. })));
+        assert_eq!(tx.buffered_packets(), 7);
+        assert_eq!(tx.pump_limit(usize::MAX, |_| {}), 7, "the rest remains queued for later deadlines");
     }
 
     #[test]
@@ -381,7 +446,7 @@ mod tests {
         let mut tx = NetSender::new(cons, 2);
         prod.push_slice(&vec![0.5f32; 10_000]); // piled up while the receiver was away
         tx.start_session(1);
-        assert_eq!(tx.pump(|_| panic!("stale audio must not be sent")), 0);
+        assert_eq!(tx.pump_limit(usize::MAX, |_| panic!("stale audio must not be sent")), 0);
     }
 
     #[test]

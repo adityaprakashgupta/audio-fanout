@@ -204,9 +204,12 @@ only on that network).
   uses a reliable stream.
 - **No codec.** Audio goes out as raw 32-bit float PCM (about 3.1 Mbit/s per receiver
   for 48 kHz stereo), so there is no compression delay.
-- **Small packets** of 2.5 ms of audio that fit one datagram.
-- **Loss concealment that keeps time.** A lost packet is replaced by silence of the
-  same length, so everything after it stays on its slot and the delay does not drift.
+- **Small, paced packets** of 2.5 ms of audio that fit one datagram. They are sent at
+  their playback duration instead of in bursts at the source device's callback period.
+- **Reordering and loss concealment that keep time.** QUIC datagrams are unordered, so
+  the receiver gives a missing sequence number 20 ms to arrive before calling it lost.
+  A real lost packet is then replaced by silence of the same length, so everything
+  after it stays on its slot and the delay does not drift.
 - **Drift correction on the receiver.** Its device clock differs from the
   broadcaster's, so the receiver runs the same buffer-level controller and resampler
   as a local output.

@@ -18,7 +18,7 @@ use crate::volume;
 use anyhow::{anyhow, Result};
 use iroh::endpoint::Connection;
 use iroh::EndpointId;
-use ringbuf::traits::{Observer, Producer, Split};
+use ringbuf::traits::{Producer, Split};
 use ringbuf::{HeapProd, HeapRb};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,11 +28,24 @@ use std::time::{Duration, Instant};
 /// Short gaps are filled with silence so the timeline (and therefore every output's
 /// delay) stays put. Longer ones are left to the playback pipeline to re-prime.
 pub const MAX_FILL_PACKETS: u32 = 20;
+/// QUIC datagrams are unordered. Give a missing sequence number this long to arrive
+/// before calling it lost; 20 ms is short enough to fit inside the jitter cushion.
+const REORDER_WINDOW: Duration = Duration::from_millis(20);
+/// Bound both memory use and the sequence-number jump accepted from one datagram.
+const MAX_PENDING_PACKETS: i32 = 64;
+
+struct PendingPacket {
+    seq: u32,
+    frames: u16,
+    data: Vec<u8>,
+}
 
 /// Turns packets into ring-buffer samples and keeps the loss books. Pure logic.
 pub struct Ingest {
     ch: usize,
     expected: Option<u32>,
+    pending: Vec<PendingPacket>,
+    gap_since: Option<Instant>,
     scratch: Vec<f32>,
     pub received: u32,
     pub lost: u32,
@@ -41,38 +54,128 @@ pub struct Ingest {
 
 impl Ingest {
     pub fn new(ch: usize) -> Self {
-        Ingest { ch, expected: None, scratch: Vec::with_capacity(2048), received: 0, lost: 0, late: 0 }
+        Ingest {
+            ch,
+            expected: None,
+            pending: Vec::new(),
+            gap_since: None,
+            scratch: Vec::with_capacity(2048),
+            received: 0,
+            lost: 0,
+            late: 0,
+        }
     }
 
-    pub fn on_audio(&mut self, seq: u32, frames: u16, data: &[u8], prod: &mut (impl Producer<Item = f32> + Observer)) {
+    pub fn on_audio(&mut self, seq: u32, frames: u16, data: &[u8], prod: &mut impl Producer<Item = f32>) {
+        self.on_audio_at(Instant::now(), seq, frames, data, prod);
+    }
+
+    /// Give delayed packets another chance to arrive even if no newer datagram arrives.
+    pub fn flush(&mut self, prod: &mut impl Producer<Item = f32>) {
+        self.flush_at(Instant::now(), prod);
+    }
+
+    fn on_audio_at(
+        &mut self,
+        now: Instant,
+        seq: u32,
+        frames: u16,
+        data: &[u8],
+        prod: &mut impl Producer<Item = f32>,
+    ) {
         let n = frames as usize * self.ch;
         if frames == 0 || data.len() != n * 4 {
             return; // does not match the session's format
         }
         let exp = *self.expected.get_or_insert(seq);
-        let diff = seq.wrapping_sub(exp) as i32; // wrap-safe ordering
+        let mut diff = seq.wrapping_sub(exp) as i32; // wrap-safe ordering
         if diff < 0 {
             self.late += 1; // duplicate or arrived after its slot was already skipped
             return;
         }
-        if diff > 0 {
-            let missing = diff as u32;
-            self.lost = self.lost.saturating_add(missing);
-            if missing <= MAX_FILL_PACKETS {
-                let silence = missing as usize * n;
-                if prod.vacant_len() >= silence + n {
-                    prod.push_iter(std::iter::repeat(0.0f32).take(silence));
-                }
+        if self.pending.iter().any(|p| p.seq == seq) {
+            self.late += 1;
+            return;
+        }
+        if diff > MAX_PENDING_PACKETS {
+            // A very large jump is a real discontinuity, not ordinary reordering. Finish
+            // the old sequence first, then resume at the new one without allocating for it.
+            self.drain(now, true, prod);
+            let exp = self.expected.expect("an initial sequence was set");
+            diff = seq.wrapping_sub(exp) as i32;
+            if diff < 0 {
+                self.late += 1;
+                return;
+            }
+            if diff > MAX_PENDING_PACKETS {
+                self.note_gap(diff as u32, frames, prod);
+                self.expected = Some(seq);
             }
         }
-        self.expected = Some(seq.wrapping_add(1));
+        self.pending.push(PendingPacket { seq, frames, data: data.to_vec() });
+        self.drain(now, false, prod);
+    }
+
+    fn flush_at(&mut self, now: Instant, prod: &mut impl Producer<Item = f32>) {
+        self.drain(now, false, prod);
+    }
+
+    /// Release contiguous audio immediately. Only expire a gap after the reorder window,
+    /// so receiving sequence 0, 2, 1 produces 0, 1, 2 rather than a false packet loss.
+    fn drain(&mut self, now: Instant, force: bool, prod: &mut impl Producer<Item = f32>) {
+        loop {
+            let Some(exp) = self.expected else { return };
+            if let Some(pos) = self.pending.iter().position(|p| p.seq == exp) {
+                let packet = self.pending.remove(pos);
+                self.expected = Some(exp.wrapping_add(1));
+                self.gap_since = None;
+                self.write_packet(&packet, prod);
+                continue;
+            }
+
+            let nearest = self
+                .pending
+                .iter()
+                .filter_map(|p| {
+                    let ahead = p.seq.wrapping_sub(exp) as i32;
+                    (ahead > 0).then_some((ahead, p.seq, p.frames))
+                })
+                .min_by_key(|(ahead, _, _)| *ahead);
+            let Some((ahead, seq, frames)) = nearest else {
+                self.gap_since = None;
+                return;
+            };
+            if !force {
+                let since = *self.gap_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < REORDER_WINDOW {
+                    return;
+                }
+            }
+            self.note_gap(ahead as u32, frames, prod);
+            self.expected = Some(seq);
+            self.gap_since = None;
+        }
+    }
+
+    fn note_gap(&mut self, missing: u32, frames: u16, prod: &mut impl Producer<Item = f32>) {
+        self.lost = self.lost.saturating_add(missing);
+        if missing <= MAX_FILL_PACKETS {
+            let silence = missing as usize * frames as usize * self.ch;
+            if prod.vacant_len() >= silence {
+                prod.push_iter(std::iter::repeat_n(0.0f32, silence));
+            }
+        }
+    }
+
+    fn write_packet(&mut self, packet: &PendingPacket, prod: &mut impl Producer<Item = f32>) {
+        let n = packet.frames as usize * self.ch;
         if prod.vacant_len() < n {
             return; // consumer stalled (e.g. output device unplugged): drop, don't count as loss
         }
         self.scratch.clear();
-        self.scratch.extend(data.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        self.scratch.extend(packet.data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
         prod.push_slice(&self.scratch);
-        self.received += 1;
+        self.received = self.received.saturating_add(1);
     }
 }
 
@@ -135,6 +238,10 @@ impl Session {
             }
             _ => false, // junk, or for another session: ignore
         }
+    }
+
+    fn flush(&mut self) {
+        self.ingest.flush(&mut self.prod);
     }
 
     pub fn report(&self) -> String {
@@ -309,7 +416,7 @@ async fn handle_inner(conn: &Connection, sh: &Arc<Shared>, remote: EndpointId) -
 
     // 4. stream until the connection closes, the broadcaster goes silent, or we are asked to stop
     let (mut out, mut tick, mut last_report) =
-        (Vec::with_capacity(64), tokio::time::interval(Duration::from_millis(50)), Instant::now());
+        (Vec::with_capacity(64), tokio::time::interval(Duration::from_millis(5)), Instant::now());
     let why = loop {
         tokio::select! {
             dg = conn.read_datagram() => match dg {
@@ -321,6 +428,7 @@ async fn handle_inner(conn: &Connection, sh: &Arc<Shared>, remote: EndpointId) -
                 Err(_) => break "broadcaster disconnected",
             },
             _ = tick.tick() => {
+                s.flush();
                 if sh.stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) { break "session replaced or receiver stopping"; }
                 if s.last_rx.elapsed() > sh.cfg.peer_timeout { break "lost the broadcaster (no packets)"; }
                 if last_report.elapsed() >= Duration::from_secs(5) {
@@ -462,7 +570,7 @@ pub fn run_receiver(o: ReceiveOptions, stop: Arc<AtomicBool>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ringbuf::traits::Consumer;
+    use ringbuf::traits::{Consumer, Observer};
 
     fn bytes(samples: &[f32]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
@@ -488,17 +596,36 @@ mod tests {
         assert_eq!((ing.received, ing.lost, ing.late), (2, 0, 0));
     }
 
+    #[test]
+    fn reordered_packets_are_resequenced_without_false_loss() {
+        let (mut ing, mut p, mut c) = rig(1);
+        let t = Instant::now();
+        ing.on_audio_at(t, 0, 2, &bytes(&[1.0, 1.0]), &mut p);
+        ing.on_audio_at(t + Duration::from_millis(1), 2, 2, &bytes(&[3.0, 3.0]), &mut p);
+        assert_eq!(drain(&mut c), vec![1.0, 1.0], "packet 2 waits briefly for packet 1");
+        ing.on_audio_at(t + Duration::from_millis(2), 1, 2, &bytes(&[2.0, 2.0]), &mut p);
+        assert_eq!(drain(&mut c), vec![2.0, 2.0, 3.0, 3.0]);
+        assert_eq!((ing.received, ing.lost, ing.late), (3, 0, 0));
+    }
+
     /// A lost packet becomes silence of the same length, so later audio stays on its
-    /// slot of the timeline and the delay does not drift.
+    /// slot of the timeline and the delay does not drift. Loss is declared only after
+    /// the reorder window has elapsed.
     #[test]
     fn a_gap_is_filled_with_silence_of_the_same_length() {
         let (mut ing, mut p, mut c) = rig(2);
-        ing.on_audio(0, 2, &bytes(&[1.0; 4]), &mut p);
-        ing.on_audio(3, 2, &bytes(&[9.0; 4]), &mut p); // 1 and 2 lost
+        let t = Instant::now();
+        ing.on_audio_at(t, 0, 2, &bytes(&[1.0; 4]), &mut p);
+        ing.on_audio_at(t + Duration::from_millis(1), 3, 2, &bytes(&[9.0; 4]), &mut p); // 1 and 2 missing
+        assert_eq!(drain(&mut c), vec![1.0; 4]);
+        ing.flush_at(t + Duration::from_millis(10), &mut p);
+        assert!(drain(&mut c).is_empty(), "the gap still has time to recover");
+        assert_eq!(ing.lost, 0);
+        ing.flush_at(t + Duration::from_millis(22), &mut p);
         let got = drain(&mut c);
-        assert_eq!(got.len(), 4 + 8 + 4);
-        assert_eq!(&got[4..12], &[0.0; 8]);
-        assert_eq!(&got[12..], &[9.0; 4]);
+        assert_eq!(got.len(), 8 + 4);
+        assert_eq!(&got[..8], &[0.0; 8]);
+        assert_eq!(&got[8..], &[9.0; 4]);
         assert_eq!((ing.received, ing.lost), (2, 2));
     }
 
