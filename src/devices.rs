@@ -5,7 +5,7 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, Host, SampleFormat, StreamConfig, SupportedStreamConfigRange};
 
 pub fn name_of(d: &Device) -> String {
-    d.name().unwrap_or_else(|_| "<unknown>".into())
+    d.description().map(|desc| desc.name().to_owned()).unwrap_or_else(|_| "<unknown>".into())
 }
 
 /// Does device `name` match `needle`? (exact, or case-insensitive substring)

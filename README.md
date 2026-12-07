@@ -412,7 +412,6 @@ cargo test --release
   codec for slow links, multicast for many receivers, and a TCP fallback for networks
   that block UDP
 - Terminal master-volume keys for platforms without a system volume to follow
-- Move to cpal 0.18 (the API changed from the 0.15 used here)
 - A custom macOS virtual device with volume control, if existing ones fall short
 
 ## License

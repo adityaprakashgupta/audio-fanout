@@ -57,13 +57,13 @@ impl Connector for OutputConnector {
         self.slave
             .lock()
             .map_err(|_| anyhow!("slave lock poisoned"))?
-            .reconfigure(cfg.channels as usize, cfg.sample_rate.0)?;
+            .reconfigure(cfg.channels as usize, cfg.sample_rate)?;
 
         let failed = Arc::new(AtomicBool::new(false));
         let (f2, label) = (failed.clone(), name.clone());
         let slave = self.slave.clone();
         let stream = dev.build_output_stream(
-            &cfg,
+            cfg,
             move |data: &mut [f32], _| match slave.try_lock() {
                 Ok(mut s) => s.fill(data),
                 Err(_) => data.fill(0.0), // supervisor is mid-reconfigure: stay silent
@@ -75,7 +75,7 @@ impl Connector for OutputConnector {
             None,
         )?;
         stream.play()?;
-        let desc = format!("{name} ({} Hz, {} ch)", cfg.sample_rate.0, cfg.channels);
+        let desc = format!("{name} ({} Hz, {} ch)", cfg.sample_rate, cfg.channels);
         Ok(OutConn { _stream: stream, failed, name, last_check: Instant::now(), desc })
     }
 
@@ -128,17 +128,17 @@ impl Connector for SourceConnector {
         let host = cpal::default_host();
         let (dev, loopback) = resolve_source(&host, &self.needle)?;
         let cfg = f32_config(&dev, loopback)?;
-        if cfg.sample_rate.0 != self.rate || cfg.channels != self.channels {
+        if cfg.sample_rate != self.rate || cfg.channels != self.channels {
             bail!(
                 "source came back as {} Hz / {} ch but was {} Hz / {} ch: restart audio-fanout",
-                cfg.sample_rate.0, cfg.channels, self.rate, self.channels
+                cfg.sample_rate, cfg.channels, self.rate, self.channels
             );
         }
         let name = name_of(&dev);
         let failed = Arc::new(AtomicBool::new(false));
         let (f2, sinks) = (failed.clone(), self.sinks.clone());
         let stream = dev.build_input_stream(
-            &cfg,
+            cfg,
             move |data: &[f32], _| {
                 let list = sinks.load();
                 for sink in list.iter() {
@@ -161,7 +161,7 @@ impl Connector for SourceConnector {
         let desc = format!(
             "{name}{} ({} Hz, {} ch)",
             if loopback { " (loopback)" } else { "" },
-            cfg.sample_rate.0,
+            cfg.sample_rate,
             cfg.channels
         );
         Ok(SrcConn { _stream: stream, failed, name, loopback, last_check: Instant::now(), desc })
