@@ -4,11 +4,12 @@
 use crate::connectors::{OutputConnector, SourceConnector};
 use crate::devices::{f32_config, name_of, resolve_output_name, resolve_source};
 use crate::log::log;
-use crate::netout::{self, NetConnector, NetSender, NetStats};
+use crate::net::{self, NetHandle};
+use crate::netout::{NetConnector, NetSender, NetStats};
 use crate::slave::{Settings, Slave, Stats};
 use crate::supervisor::{self, Timing};
 use crate::volume;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use arc_swap::ArcSwap;
 use ringbuf::traits::Split;
 use ringbuf::{HeapProd, HeapRb};
@@ -42,6 +43,7 @@ pub struct Engine {
     pub src_ch: usize,
     master: Arc<AtomicU32>,
     follow: Arc<AtomicBool>,
+    net: Option<Arc<NetHandle>>,
     sinks: SinkList,
     outputs: Vec<OutputHandle>,
     retiring: Vec<JoinHandle<()>>,
@@ -54,7 +56,7 @@ pub struct Engine {
 
 impl Engine {
     /// The source must exist now: its format sizes every ring buffer and resampler.
-    pub fn start(source_needle: &str, follow_volume: bool) -> Result<Engine> {
+    pub fn start(source_needle: &str, follow_volume: bool, net: Option<Arc<NetHandle>>) -> Result<Engine> {
         let host = cpal::default_host();
         let (dev, loopback) = resolve_source(&host, source_needle)?;
         let cfg = f32_config(&dev, loopback)?;
@@ -85,6 +87,7 @@ impl Engine {
             src_ch,
             master,
             follow,
+            net,
             sinks,
             outputs: Vec::new(),
             retiring: Vec::new(),
@@ -148,22 +151,22 @@ impl Engine {
         Ok(id)
     }
 
-    /// Add a network receiver (`host[:port]`). Like a local device it may be absent for
-    /// now: the supervisor keeps trying, and reconnects if it drops later.
-    fn add_net_output(&mut self, hostport: &str, delay_ms: u32, volume_pct: u32) -> Result<u64> {
-        let addr = netout::parse_receiver_addr(hostport)?;
-        let key = format!("net:{addr}");
+    /// Add a network receiver, by its ticket or endpoint ID. Like a local device it may be
+    /// absent for now: the supervisor keeps trying, and reconnects if it drops later.
+    fn add_net_output(&mut self, target: &str, delay_ms: u32, volume_pct: u32) -> Result<u64> {
+        let net = self.net.clone().ok_or_else(|| anyhow!("network streaming is switched off (--no-network)"))?;
+        let addr = net::parse_target(target)?;
+        let key = net::target_key(&addr.id);
         if self.outputs.iter().any(|o| o.name == key) {
-            bail!("{addr} is already in the group");
+            bail!("that receiver is already in the group");
         }
-        let rb = HeapRb::<f32>::new(self.src_rate as usize * self.src_ch * 2); // 2 s headroom
-        let (prod, cons) = rb.split();
+        let (prod, cons) = HeapRb::<f32>::new(self.src_rate as usize * self.src_ch * 2).split(); // 2 s headroom
         let id = self.next_id;
         self.next_id += 1;
 
         let settings = Arc::new(Settings::new(delay_ms, volume_pct));
         let stats = Arc::new(Stats::default());
-        let net = Arc::new(NetStats::default());
+        let netstats = Arc::new(NetStats::default());
         let sender = Arc::new(Mutex::new(NetSender::new(cons, self.src_ch)));
 
         let sink = Arc::new(Sink { id, prod: Mutex::new(prod) });
@@ -177,24 +180,25 @@ impl Engine {
         let join = supervisor::spawn(
             key.clone(),
             {
-                let (settings, net) = (settings.clone(), net.clone());
+                let (settings, netstats) = (settings.clone(), netstats.clone());
                 let (rate, channels) = (self.src_rate, self.src_ch as u16);
                 move || NetConnector {
+                    net,
                     addr,
                     sender,
                     settings,
-                    stats: net,
+                    stats: netstats,
                     rate,
                     channels,
-                    handshake_timeout: std::time::Duration::from_millis(1500),
+                    handshake_timeout: std::time::Duration::from_secs(8),
                 }
             },
             stop.clone(),
             stats.clone(),
             Timing::default(),
         );
-        log(format!("added network output: {addr}"));
-        self.outputs.push(OutputHandle { id, name: key, settings, stats, net: Some(net), stop, join: Some(join) });
+        log(format!("added network output: {key}"));
+        self.outputs.push(OutputHandle { id, name: key, settings, stats, net: Some(netstats), stop, join: Some(join) });
         Ok(id)
     }
 

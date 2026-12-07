@@ -1,35 +1,33 @@
-//! Wire protocol for network streaming. Everything is UDP, little-endian.
+//! Wire messages for network streaming. They travel inside an iroh (QUIC) connection,
+//! little-endian, each with a 12-byte header: magic "AF" | version | type | session | seq.
 //!
-//! Common 12-byte header: magic "AF" | version | type | session u32 | seq u32
+//!   HELLO  broadcaster -> receiver   rate u32, channels u16, frames/packet u16, name
+//!          (sent on a reliable stream at connect, together with the receiver's ACK)
+//!   ACK    receiver -> broadcaster   status u8 (0 ok, 1 busy, 2 unsupported), name
+//!   AUDIO  broadcaster -> receiver   frames u16, then frames*channels f32 samples
+//!          (QUIC datagram: unreliable, so a lost packet never stalls the stream)
+//!   STATE  broadcaster -> receiver   delay_ms u16, volume_pct u8, muted u8, send time u64 (us)
+//!          (datagram, sent on any change and 4x/second as heartbeat; doubles as a ping)
+//!   PONG   receiver -> broadcaster   echoed send time, buffer fill/target, packet counters
+//!          (datagram)
 //!
-//!   HELLO    broadcaster -> receiver  rate u32, channels u16, frames/packet u16, name
-//!   ACK      receiver -> broadcaster  status u8 (0 ok, 1 busy, 2 unsupported), name
-//!   AUDIO    broadcaster -> receiver  frames u16, then frames*channels f32 samples
-//!   STATE    broadcaster -> receiver  delay_ms u16, volume_pct u8, muted u8, send time u64 (us)
-//!            (sent immediately on any change and 4x/second as heartbeat; doubles as a ping)
-//!   PONG     receiver -> broadcaster  echoed send time, buffer fill/target, packet counters
-//!   BYE      either way               end the session
-//!   ANNOUNCE receiver -> LAN broadcast  stream port, busy flag, name (discovery)
-//!
-//! Audio is raw f32 PCM: no codec means no codec latency. A UDP packet is kept under
-//! ~1.2 KB so it is never IP-fragmented.
+//! Encryption, peer authentication, NAT traversal and relaying are all done by the
+//! transport (iroh), not here. Audio is raw f32 PCM: no codec means no codec latency.
+//! A packet must fit one QUIC datagram (about 1.2 KB on a standard path), so audio
+//! packets are kept to ~1 KB.
 
 pub const MAGIC: [u8; 2] = *b"AF";
 pub const VERSION: u8 = 1;
-pub const DEFAULT_PORT: u16 = 47800;
-pub const DISCOVERY_PORT: u16 = 47801;
 pub const HEADER_LEN: usize = 12;
 pub const MAX_NAME: usize = 64;
-/// Payload budget per audio packet.
-pub const MAX_AUDIO_BYTES: usize = 1200;
+/// Payload budget per audio packet (120 stereo frames = 2.5 ms).
+pub const MAX_AUDIO_BYTES: usize = 960;
 
 const T_HELLO: u8 = 1;
 const T_ACK: u8 = 2;
 const T_AUDIO: u8 = 3;
 const T_STATE: u8 = 4;
 const T_PONG: u8 = 5;
-const T_BYE: u8 = 6;
-const T_ANNOUNCE: u8 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -72,8 +70,6 @@ pub enum Packet<'a> {
         underruns: u32,
         playing: bool,
     },
-    Bye { session: u32 },
-    Announce { port: u16, busy: bool, name: &'a str },
 }
 
 /// Audio frames per packet for a channel count (keeps packets under the budget).
@@ -157,17 +153,6 @@ pub fn encode_pong(
     buf.push(playing as u8);
 }
 
-pub fn encode_bye(buf: &mut Vec<u8>, session: u32) {
-    header(buf, T_BYE, session, 0);
-}
-
-pub fn encode_announce(buf: &mut Vec<u8>, port: u16, busy: bool, name: &str) {
-    header(buf, T_ANNOUNCE, 0, 0);
-    buf.extend_from_slice(&port.to_le_bytes());
-    buf.push(busy as u8);
-    put_name(buf, name);
-}
-
 // ---- decoding ---------------------------------------------------------------------
 
 fn u16_at(p: &[u8], i: usize) -> Option<u16> {
@@ -230,8 +215,6 @@ pub fn decode(b: &[u8]) -> Option<Packet<'_>> {
             underruns: u32_at(p, 20)?,
             playing: *p.get(24)? != 0,
         },
-        T_BYE => Packet::Bye { session },
-        T_ANNOUNCE => Packet::Announce { port: u16_at(p, 0)?, busy: *p.get(2)? != 0, name: name_at(p, 3)? },
         _ => return None,
     })
 }
@@ -273,11 +256,9 @@ mod tests {
             Some(Packet::Pong { session: 7, t_us: 99, fill_ms: 38, target_ms: 50, received: 1000, lost: 3, underruns: 1, playing: true })
         );
 
-        encode_bye(&mut b, 7);
-        assert_eq!(decode(&b), Some(Packet::Bye { session: 7 }));
-
-        encode_announce(&mut b, 47_800, true, "Kitchen \u{1F3A7}");
-        assert_eq!(decode(&b), Some(Packet::Announce { port: 47_800, busy: true, name: "Kitchen \u{1F3A7}" }));
+        // names may be any UTF-8
+        encode_ack(&mut b, 7, Status::Ok, "Kitchen \u{1F3A7}");
+        assert_eq!(decode(&b), Some(Packet::Ack { session: 7, status: Status::Ok, name: "Kitchen \u{1F3A7}" }));
     }
 
     #[test]
@@ -285,7 +266,7 @@ mod tests {
         assert_eq!(decode(&[]), None);
         assert_eq!(decode(b"not our protocol at all"), None);
         let mut b = Vec::new();
-        encode_bye(&mut b, 1);
+        encode_state(&mut b, 1, 1, 1, 1, false, 1);
         let mut wrong_version = b.clone();
         wrong_version[2] = VERSION + 1;
         assert_eq!(decode(&wrong_version), None);
@@ -312,8 +293,6 @@ mod tests {
         all.push(b.clone());
         encode_pong(&mut b, 1, 1, 1, 1, 1, 1, 1, true);
         all.push(b.clone());
-        encode_announce(&mut b, 1, false, "z");
-        all.push(b.clone());
         for pkt in &all {
             for cut in 0..pkt.len() {
                 let _ = decode(&pkt[..cut]);
@@ -339,9 +318,9 @@ mod tests {
     fn long_names_are_truncated_on_a_char_boundary() {
         let long = "\u{00e9}".repeat(100); // 2 bytes per char, 200 bytes
         let mut b = Vec::new();
-        encode_announce(&mut b, 1, false, &long);
+        encode_ack(&mut b, 1, Status::Ok, &long);
         match decode(&b) {
-            Some(Packet::Announce { name, .. }) => {
+            Some(Packet::Ack { name, .. }) => {
                 assert!(name.len() <= MAX_NAME && name.chars().all(|c| c == '\u{00e9}'));
             }
             other => panic!("{other:?}"),
@@ -353,8 +332,8 @@ mod tests {
         for ch in 1..=8usize {
             let bytes = packet_frames(ch) * ch * 4;
             assert!(bytes <= MAX_AUDIO_BYTES, "{ch} ch -> {bytes} bytes");
-            assert!(HEADER_LEN + 2 + bytes < 1400);
+            assert!(HEADER_LEN + 2 + bytes < 1100, "must fit a QUIC datagram");
         }
-        assert_eq!(packet_frames(2), 150);
+        assert_eq!(packet_frames(2), 120);
     }
 }
