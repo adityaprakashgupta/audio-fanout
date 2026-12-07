@@ -62,7 +62,7 @@ impl Engine {
         let cfg = f32_config(&dev, loopback)?;
         let source_name = name_of(&dev);
         drop(dev);
-        let (src_ch, src_rate) = (cfg.channels as usize, cfg.sample_rate.0);
+        let (src_ch, src_rate) = (cfg.channels as usize, cfg.sample_rate);
 
         let global_stop = Arc::new(AtomicBool::new(false));
         let follow = Arc::new(AtomicBool::new(follow_volume));

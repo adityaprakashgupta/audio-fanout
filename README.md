@@ -477,7 +477,6 @@ cargo test --release
   for slow or relayed links, one stream fanned out to many receivers, and showing a
   receiver's own device list so the broadcaster can pick which device it plays on
 - Terminal master-volume keys for platforms without a system volume to follow
-- Move to cpal 0.18 (the API changed from the 0.15 used here)
 - A custom macOS virtual device with volume control, if existing ones fall short
 
 ## License
