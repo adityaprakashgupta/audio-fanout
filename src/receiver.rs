@@ -10,7 +10,7 @@
 use crate::connectors::OutputConnector;
 use crate::log::log;
 use crate::net::{read_framed, write_framed, NetHandle, NetOptions};
-use crate::netout::local_name;
+use crate::netout::{local_name, PEER_TIMEOUT};
 use crate::proto::{self, Packet, Status};
 use crate::slave::{Settings, Slave, Stats};
 use crate::supervisor::{self, Timing};
@@ -560,7 +560,7 @@ pub fn run_receiver(o: ReceiveOptions, stop: Arc<AtomicBool>) -> Result<()> {
     }
     println!("On the broadcaster, pick this receiver in the dropdown (same network), or add it with its ticket.");
 
-    let cfg = ReceiverConfig { name, jitter_ms: o.jitter_ms, peer_timeout: Duration::from_millis(1500) };
+    let cfg = ReceiverConfig { name, jitter_ms: o.jitter_ms, peer_timeout: PEER_TIMEOUT };
     let n2 = net.clone();
     net.block_on(serve(n2, cfg, master, settings, start_output, Arc::new(RxStatus::default()), allow, stop.clone()));
     stop.store(true, Ordering::Relaxed);

@@ -25,8 +25,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// No answer from the receiver for this long means it is gone.
-const PEER_TIMEOUT: Duration = Duration::from_millis(1500);
+/// No answer from the receiver for this long means it is gone. Wi-Fi reconnects can
+/// take several seconds, so give iroh time to migrate the existing QUIC connection
+/// before tearing down the audio session and starting a fresh handshake.
+pub const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_millis(250);
 
 /// Which path the connection currently uses.

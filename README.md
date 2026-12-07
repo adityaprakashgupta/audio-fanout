@@ -238,6 +238,10 @@ receiver statistics) as datagrams. ALPN: `audio-fanout/1`.
   isolation); paste the ticket instead.
 - The first connection across the internet can take a few seconds (finding the peer,
   hole punching) before audio starts.
+- After a network change, both peers allow 5 seconds for iroh to migrate the existing
+  connection before rebuilding the session. Audio can resume without a new handshake
+  when the network returns within that window; a genuinely closed connection is retried
+  immediately.
 - One broadcaster per receiver, and one output device per receiver.
 - Receivers are not synchronized to a shared clock: alignment between them is by ear.
 
